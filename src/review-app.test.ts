@@ -119,9 +119,17 @@ test('Review continues with card ten and then thirteen after two cloud updates',
   assert.equal(document.querySelector('#reviewCardAnswer .answer-nl')?.textContent, 'Ik tel tot dertien.');
   gradeCards(13, 20);
   assert.ok(document.querySelector('.review-summary-stat')?.textContent?.includes('20 wist je'));
-  click('[data-action="end-review"]');
-  assert.ok(!storage.has('poortaal_review_session:learner'));
+  const checkpointKey = 'poortaal_review_session:learner';
+  assert.ok(!storage.has(checkpointKey));
   await new Promise(setImmediate);
+
+  // A previous version saved completed rounds under the same checkpoint key.
+  storage.set(checkpointKey, JSON.stringify({ words, index: words.length, know: 20, again: 0, revealed: false }));
+  ({ document, events } = await bootReview());
+  await new Promise(setImmediate);
+  assert.ok(!storage.has(checkpointKey));
+  assert.ok(!document.querySelector('.review-summary'));
+  assert.equal(document.getElementById('reviewHomeSection')!.style.display, '');
 });
 
 test('Review shows the completed batch and keeps the remaining count in sync with the badge', async t => {
@@ -155,8 +163,7 @@ test('Review shows the completed batch and keeps the remaining count in sync wit
   assert.equal(text('#navReviewBadge'), '7');
 
   now += 60_000;
-  (f.events.location as { hash: string }).hash = '#review?daily-chat';
-  f.events.dispatchEvent(new Event('hashchange'));
+  f.events.dispatchEvent(new Event('poortaal:expression-saved'));
   assert.equal(text('#reviewSummaryRemaining'), 'Vandaag nog 8 kaarten te herhalen');
   assert.equal(text('#navReviewBadge'), '8');
   assert.equal(text('.review-summary-total'), '25 kaarten beoordeeld');
@@ -165,6 +172,63 @@ test('Review shows the completed batch and keeps the remaining count in sync wit
   assert.equal(text('#navReviewBadge'), '8');
   f.click('[data-action="start-review"]');
   assert.equal(text('.review-progress-text'), '1 / 8');
+});
+
+test('Review shows the current queue on return and keeps an unfinished card in place', async t => {
+  const f = await liveFixture(t);
+  let now = new Date(2026, 9, 20, 12).getTime();
+  t.mock.method(Date, 'now', () => now);
+  const expressions = [1, 2, 3].map(index => ({
+    id: `later-${index}`, level: 0, dueAt: now + index * 60_000,
+    card: { kind: 'useful', dutch: `Ik heb ${index} boeken.`, quote: `Ik heb ${index} boeken.`,
+      english: `I have ${index} books.`, explanation: 'Counting books.' },
+  }));
+  f.storage.set('poortaal_daily_chat_review:guest', JSON.stringify(expressions));
+  const setRoute = (hash: string) => {
+    (f.events.location as { hash: string }).hash = hash;
+    f.events.dispatchEvent(new Event('hashchange'));
+  };
+  const setVisibility = (visibilityState: DocumentVisibilityState) => {
+    Object.defineProperty(f.document, 'visibilityState', { value: visibilityState, configurable: true });
+    f.document.dispatchEvent(new f.document.defaultView!.Event('visibilitychange'));
+  };
+  const text = (selector: string) => f.document.querySelector(selector)?.textContent;
+
+  setRoute('#review');
+  await f.wait(() => text('.review-count-num') === '1');
+  f.click('[data-action="start-review"]');
+  f.click('#reviewFrontCard');
+  const card = f.document.getElementById('reviewFrontCard');
+  setVisibility('hidden');
+  setVisibility('visible');
+  f.click('#nav-review');
+  assert.equal(f.document.getElementById('reviewFrontCard'), card);
+  assert.ok(f.document.querySelector('#reviewCardAnswer.revealed'));
+  f.click('#reviewBtnKnow');
+
+  const returns = [
+    () => { setVisibility('hidden'); setVisibility('visible'); },
+    () => f.click('#nav-review'),
+    () => f.events.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true })),
+  ];
+  for (const [index, reopen] of returns.entries()) {
+    assert.ok(f.document.querySelector('.review-summary'));
+    now += 60_000;
+    reopen();
+    assert.ok(!f.document.querySelector('.review-summary'));
+    assert.equal(text('.review-count-num'), '1');
+    assert.equal(text('#navReviewBadge'), '1');
+    f.click('[data-action="start-review"]');
+    assert.equal(text('.review-card-cue'), expressions[index].card.english);
+    f.click('#reviewFrontCard');
+    f.click('#reviewBtnKnow');
+  }
+
+  setRoute('#home');
+  setRoute('#review');
+  assert.ok(!f.document.querySelector('.review-summary'));
+  assert.equal(text('.review-empty-title'), 'Alles fris voor vandaag');
+  assert.ok(f.document.getElementById('navReviewBadge')?.hidden);
 });
 
 test('Review plays the complete example sentence and keeps the current card', async t => {
