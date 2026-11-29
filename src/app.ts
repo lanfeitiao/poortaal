@@ -371,11 +371,16 @@ function checkpointReviewSession() {
 }
 function restoreReviewSession(): boolean {
   if (reviewSessionActive) return true;
-  const saved = readReviewCheckpoint(learningOwner());
+  const owner = learningOwner();
+  const saved = readReviewCheckpoint(owner);
   if (!saved) return false;
+  if (saved.index === saved.cards.length) {
+    clearReviewCheckpoint(owner);
+    return false;
+  }
   const entries = new Map(searchHistory.map(entry => [entry.word, entry]));
   const currentDue = new Map(getDueWords().map(item => [item.entry.word, item]));
-  const expressions = new Map(readExpressions(learningOwner()).map(item => [item.id, { ...item, kind: 'expression' as const }]));
+  const expressions = new Map(readExpressions(owner).map(item => [item.id, { ...item, kind: 'expression' as const }]));
   const stats = getWordStats();
   const queue: ReviewItem[] = [];
   let missingBefore = 0;
@@ -393,10 +398,11 @@ function restoreReviewSession(): boolean {
     if (item) queue.push(item);
     else if (index < saved.index) missingBefore++;
   }
-  // History may still be arriving from cloud sync; keep the checkpoint until then.
-  if (!queue.length) return false;
+  const nextIndex = saved.index - missingBefore;
+  // Pending cards may still be arriving from cloud sync, so keep the checkpoint.
+  if (nextIndex >= queue.length) return false;
   reviewQueue = queue;
-  reviewIndex = Math.min(queue.length, Math.max(0, saved.index - missingBefore));
+  reviewIndex = nextIndex;
   // Removed history entries must not produce an impossible checkpoint.
   const know = Math.min(saved.know, reviewIndex);
   reviewResults = { know, again: Math.min(saved.again, reviewIndex - know) };
@@ -444,12 +450,8 @@ function renderReviewCue(english: string) {
 
 function renderReviewSession() {
   const root = document.getElementById('reviewSessionSection');
-  if (!root) return;
-  if (reviewIndex >= reviewQueue.length) {
-    renderReviewSummary();
-    return;
-  }
   const item = reviewQueue[reviewIndex];
+  if (!root || !item) return;
   const data = item.kind === 'word' ? getCachedWord(item.id) || item.entry.wordData! : null;
   if (item.kind === 'word' && data) {
     currentWordReview ||= wordReviewContent(data, item.stats.reviews?.length || 0, getWordAttempts(item.id));
@@ -618,8 +620,13 @@ function advanceReviewCard() {
   reviewIndex++;
   currentWordReview = null;
   reviewRevealed = false;
-  checkpointReviewSession();
-  renderReviewSession();
+  if (reviewIndex === reviewQueue.length) {
+    clearReviewCheckpoint(learningOwner());
+    renderReviewSummary();
+  } else {
+    checkpointReviewSession();
+    renderReviewSession();
+  }
   window.scrollTo?.(0, 0);
 }
 
@@ -639,7 +646,7 @@ function renderReviewSummary() {
   root.innerHTML = `
     <div class="review-summary">
       <div class="review-summary-emoji">🌳</div>
-      <div class="review-summary-title">Klaar!</div>
+      <div class="review-summary-title">Ronde afgerond</div>
       <div class="review-summary-total">${reviewed ? `${reviewCardCount(reviewed)} beoordeeld` : 'Geen kaarten beoordeeld'}</div>
       ${lines.join('')}
       <p class="review-summary-remaining" id="reviewSummaryRemaining" role="status"></p>
@@ -649,8 +656,9 @@ function renderReviewSummary() {
   updateReviewBadge();
 }
 function endReviewSessionToHome() {
-  clearReviewCheckpoint(learningOwner());
-  reviewSessionActive = false; reviewQueue = []; reviewIndex = 0; reviewResults = { know: 0, again: 0 }; reviewRevealed = false; currentWordReview = null; renderReviewHome();
+  if (reviewIndex < reviewQueue.length) clearReviewCheckpoint(learningOwner());
+  resetReviewSessionIfActive();
+  renderReviewHome();
 }
 function exitReviewSession() {
   if (!reviewSessionActive) return;
@@ -665,11 +673,20 @@ function resetReviewSessionIfActive() {
   currentWordReview = null;
   const session = document.getElementById('reviewSessionSection');
   const home = document.getElementById('reviewHomeSection');
-  if (session) session.style.display = 'none';
+  if (session) {
+    session.style.display = 'none';
+    session.innerHTML = '';
+  }
   if (home) home.style.display = '';
 }
-function handleRoute() {
+
+function refreshReviewOnEntry() {
+  if (reviewSessionActive && reviewIndex >= reviewQueue.length) resetReviewSessionIfActive();
   updateReviewBadge();
+  renderReviewRoute();
+}
+
+function handleRoute() {
   const hash = window.location.hash || '#home';
   const route = hash.split('?')[0];
   const isHome = route === '#home' || route === '' || route === '#';
@@ -688,15 +705,22 @@ function handleRoute() {
   if (isPractice) { renderPracticeHistoryList(); if (!structuredPractice.session) restoreStructuredPractice(); }
   else { stopRealtimeEncounter(); showPracticePicker(); }
   if (isReview) {
-    renderReviewRoute();
+    refreshReviewOnEntry();
     window.scrollTo?.(0, 0);
-  } else resetReviewSessionIfActive();
+  } else {
+    resetReviewSessionIfActive();
+    updateReviewBadge();
+  }
 }
 window.addEventListener('hashchange', handleRoute);
 window.addEventListener('poortaal:expression-saved', () => updateReviewBadge());
 window.addEventListener('pagehide', () => leaveDailyChat());
-window.addEventListener('pageshow', () => {
+window.addEventListener('pageshow', event => {
   if (window.location.hash.split('?')[0] === '#daily-chat') showDailyChat(API_BASE);
+  if (event.persisted) refreshReviewOnEntry();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refreshReviewOnEntry();
 });
 
 // --- Daily Word ---
@@ -734,6 +758,9 @@ async function loadDailyWord() {
 // --- Init ---
 document.addEventListener('DOMContentLoaded', () => {
   initAuth(); renderHistory(); updateReviewBadge(); loadDailyWord();
+  document.getElementById('nav-review').addEventListener('click', () => {
+    if (window.location.hash === '#review') refreshReviewOnEntry();
+  });
   document.getElementById('wordInput').addEventListener('keydown', e => { if (e.key === 'Enter') lookupWord(); });
   document.getElementById('practiceWordInput').addEventListener('keydown', e => { if (e.key === 'Enter') startPracticeWithInput(); });
   handleRoute(); window.addEventListener('keydown', onReviewKeydown);
